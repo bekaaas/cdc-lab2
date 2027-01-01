@@ -20,6 +20,8 @@ seen = Counter()
 pending = []
 store = {}
 writes = Counter()
+balance = 1000
+snapshots = {}
 
 
 def send(kind, data, target=None):
@@ -101,6 +103,25 @@ def put(key, value, context):
     send("write", {"key": key, "version": version})
 
 
+def marker(sid, source=None):
+    if sid not in snapshots:
+        snapshots[sid] = {
+            "balance": balance,
+            "in_flight": {name: [] for name in peers},
+            "open": set(peers),
+        }
+        send("marker", sid)
+    snapshots[sid]["open"].discard(source)
+
+
+def credit(source, amount):
+    global balance
+    balance += amount
+    for state in snapshots.values():
+        if source in state["open"]:
+            state["in_flight"][source].append(amount)
+
+
 def receive(packet):
     if packet["id"] in received:
         return
@@ -110,10 +131,15 @@ def receive(packet):
         drain()
     elif packet["kind"] == "write":
         merge(data["key"], data["version"])
+    elif packet["kind"] == "marker":
+        marker(data, packet["source"])
+    elif packet["kind"] == "transfer":
+        credit(packet["source"], data)
     received.add(packet["id"])
 
 
 def route(method, path, body):
+    global balance
     if path.startswith("/kv/"):
         key = path[4:]
         if method == "PUT":
@@ -122,11 +148,30 @@ def route(method, path, body):
         if method == "GET":
             return 200, {"versions": store.get(key, [])}
     if method == "GET":
+        if path == "/balance":
+            return 200, {"balance": balance}
+        if path.startswith("/snapshot/"):
+            state = snapshots.get(path.split("/", 2)[2])
+            if state is None:
+                return 404, {}
+            return 200, {"done": not state["open"], "balance": state["balance"],
+                         "in_flight": state["in_flight"]}
         if path == "/health":
             return 200, {"node": NODE}
         if path == "/log":
             return 200, {"messages": messages}
     elif method == "POST":
+        if path == "/snapshot":
+            sid = uuid4().hex
+            marker(sid)
+            return 200, {"id": sid}
+        if path == "/transfer":
+            target, amount = body["to"], body["amount"]
+            if target not in peers or type(amount) is not int or not 0 < amount <= balance:
+                return 400, {"error": "invalid transfer"}
+            balance -= amount
+            send("transfer", amount, target)
+            return 200, {}
         if path == "/say":
             say(body["text"])
             return 200, {}
