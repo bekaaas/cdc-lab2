@@ -18,6 +18,8 @@ lamport = 0
 clock = Counter()
 seen = Counter()
 pending = []
+store = {}
+writes = Counter()
 
 
 def send(kind, data, target=None):
@@ -77,6 +79,28 @@ def drain():
             return
 
 
+def covered(x, y):
+    return all(count <= y.get(n, 0) for n, count in x.items())
+
+
+def merge(key, version):
+    versions = store.get(key, [])
+    vc = version["vc"]
+    if any(covered(vc, old["vc"]) for old in versions):
+        return
+    store[key] = [old for old in versions if not covered(old["vc"], vc)] + [version]
+    writes[key] = max(writes[key], vc.get(NODE, 0))
+
+
+def put(key, value, context):
+    # Only the client knows which versions this write supersedes.
+    vc = dict(context)
+    vc[NODE] = max(writes[key], vc.get(NODE, 0)) + 1
+    version = {"value": value, "vc": vc}
+    merge(key, version)
+    send("write", {"key": key, "version": version})
+
+
 def receive(packet):
     if packet["id"] in received:
         return
@@ -84,10 +108,19 @@ def receive(packet):
     if packet["kind"] == "chat":
         pending.append(data)
         drain()
+    elif packet["kind"] == "write":
+        merge(data["key"], data["version"])
     received.add(packet["id"])
 
 
 def route(method, path, body):
+    if path.startswith("/kv/"):
+        key = path[4:]
+        if method == "PUT":
+            put(key, body["value"], body.get("context", {}))
+            return 200, {}
+        if method == "GET":
+            return 200, {"versions": store.get(key, [])}
     if method == "GET":
         if path == "/health":
             return 200, {"node": NODE}
