@@ -15,6 +15,7 @@ lock = Lock()
 received = set()
 messages = []
 lamport = 0
+clock = Counter()
 
 
 def send(kind, data, target=None):
@@ -45,16 +46,19 @@ def worker(name):
 
 
 def say(text):
-    global lamport
+    global lamport, clock
     lamport += 1
-    message = {"from": NODE, "text": text, "lamport": lamport}
+    clock[NODE] += 1
+    message = {"from": NODE, "text": text, "lamport": lamport, "vc": dict(clock)}
     messages.append(message)
     send("chat", message)
 
 
 def deliver(message):
-    global lamport
+    global lamport, clock
     lamport = max(lamport, message["lamport"]) + 1
+    clock |= Counter(message["vc"])
+    clock[NODE] += 1
     messages.append(message)
 
 
