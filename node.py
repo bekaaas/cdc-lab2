@@ -1,37 +1,111 @@
-"""One node. Start from this file or replace it: any language is fine, only the HTTP API counts."""
 import json
 import os
+import time
+from collections import Counter
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from queue import Queue
+from threading import Lock, Thread
+from uuid import uuid4
 
-NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
-PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+NODE = os.environ["NODE_ID"]
+peers = {p.split(":")[0]: p for p in os.environ["PEERS"].split(",") if p}
+outbox = {name: Queue() for name in peers}
+lock = Lock()
+received = set()
+messages = []
+lamport = 0
+
+
+def send(kind, data, target=None):
+    packet = json.dumps({"id": uuid4().hex, "source": NODE, "kind": kind, "data": data})
+    for name, queue in outbox.items():
+        if target is None or name == target:
+            queue.put(packet)
+
+
+def worker(name):
+    # One FIFO per peer. Retry the same packet until it is acknowledged.
+    while True:
+        packet = outbox[name].get()
+        while True:
+            conn = HTTPConnection(peers[name], timeout=0.8)
+            try:
+                conn.request("POST", "/receive", packet, {"Content-Type": "application/json"})
+                response = conn.getresponse()
+                response.read()
+                if response.status == 200:
+                    break
+            except (OSError, HTTPException):
+                pass
+            finally:
+                conn.close()
+            time.sleep(0.1)
+        outbox[name].task_done()
+
+
+def say(text):
+    global lamport
+    lamport += 1
+    message = {"from": NODE, "text": text, "lamport": lamport}
+    messages.append(message)
+    send("chat", message)
+
+
+def deliver(message):
+    global lamport
+    lamport = max(lamport, message["lamport"]) + 1
+    messages.append(message)
+
+
+def receive(packet):
+    if packet["id"] in received:
+        return
+    data = packet["data"]
+    if packet["kind"] == "chat":
+        deliver(data)
+    received.add(packet["id"])
+
+
+def route(method, path, body):
+    if method == "GET":
+        if path == "/health":
+            return 200, {"node": NODE}
+        if path == "/log":
+            return 200, {"messages": messages}
+    elif method == "POST":
+        if path == "/say":
+            say(body["text"])
+            return 200, {}
+        if path == "/receive" and body["source"] in peers:
+            receive(body)
+            return 200, {}
+    return 404, {}
 
 
 class Handler(BaseHTTPRequestHandler):
-    def reply(self, status, body):
-        data = json.dumps(body).encode()
+    def handle_request(self):
+        try:
+            size = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(size) or b"{}")
+            with lock:
+                status, result = route(self.command, self.path, body)
+                payload = json.dumps(result).encode()
+        except (KeyError, ValueError, TypeError):
+            status, payload = 400, b'{"error":"bad request"}'
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
-        self.wfile.write(data)
+        self.wfile.write(payload)
 
-    def body(self):
-        return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
-
-    def do_GET(self):
-        if self.path == "/health":
-            return self.reply(200, {"node": NODE_ID})
-        self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
-
-    def do_POST(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /say (Part 1)
-
-    def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+    do_GET = do_POST = do_PUT = handle_request
 
     def log_message(self, *args):
         pass
 
 
-ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+if __name__ == "__main__":
+    for peer in peers:
+        Thread(target=worker, args=(peer,), daemon=True).start()
+    ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
