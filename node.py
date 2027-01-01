@@ -16,6 +16,8 @@ received = set()
 messages = []
 lamport = 0
 clock = Counter()
+seen = Counter()
+pending = []
 
 
 def send(kind, data, target=None):
@@ -46,12 +48,13 @@ def worker(name):
 
 
 def say(text):
-    global lamport, clock
+    global lamport
     lamport += 1
     clock[NODE] += 1
     message = {"from": NODE, "text": text, "lamport": lamport, "vc": dict(clock)}
     messages.append(message)
-    send("chat", message)
+    send("chat", {"message": message, "seen": dict(seen)})
+    seen[NODE] += 1
 
 
 def deliver(message):
@@ -60,6 +63,18 @@ def deliver(message):
     clock |= Counter(message["vc"])
     clock[NODE] += 1
     messages.append(message)
+    seen[message["from"]] += 1
+
+
+def drain():
+    # Delivery can unlock an earlier arrival, so restart after each match.
+    while pending:
+        for i, item in enumerate(pending):
+            if all(seen[n] >= count for n, count in item["seen"].items()):
+                deliver(pending.pop(i)["message"])
+                break
+        else:
+            return
 
 
 def receive(packet):
@@ -67,7 +82,8 @@ def receive(packet):
         return
     data = packet["data"]
     if packet["kind"] == "chat":
-        deliver(data)
+        pending.append(data)
+        drain()
     received.add(packet["id"])
 
 
